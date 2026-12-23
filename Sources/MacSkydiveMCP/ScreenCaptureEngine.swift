@@ -199,6 +199,16 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
 
         let sem = DispatchSemaphore(value: 0)
         var startError: Error?
+        let sigLock = NSLock()
+        var signaled = false
+        func signalOnce() {
+            sigLock.lock()
+            defer { sigLock.unlock() }
+            if !signaled {
+                signaled = true
+                sem.signal()
+            }
+        }
 
         Task {
             do {
@@ -209,6 +219,8 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
                     throw CaptureFailure.noDisplayAvailable
                 }
 
+                // OverlayHUD panels set NSWindow.sharingType = .none so WindowServer excludes them
+                // natively from ScreenCaptureKit without needing cross-process filter lists.
                 let filter = SCContentFilter(display: display, excludingWindows: [])
                 let config = SCStreamConfiguration()
 
@@ -231,18 +243,26 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
 
                 let newStream = SCStream(filter: filter, configuration: config, delegate: self)
                 try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.sampleQueue)
+                // Retain stream BEFORE startCapture so ARC never drops it mid-handshake
+                self.retainPendingStream(newStream)
+
                 try await newStream.startCapture()
 
                 self.recordStreamStarted(newStream, displayID: display.displayID, bounds: bounds)
                 Logger.info("SCStream started on display \(display.displayID) (\(config.width)x\(config.height), logical \(Int(bounds.width))x\(Int(bounds.height)))")
             } catch {
+                let nsErr = error as NSError
                 startError = error
-                self.recordStreamFailed(error.localizedDescription)
+                self.recordStreamFailed("\(nsErr.domain)(\(nsErr.code)): \(error.localizedDescription)")
+                Logger.error("SCStream start failed: \(nsErr.domain)(\(nsErr.code)) \(error.localizedDescription)")
             }
-            sem.signal()
+            signalOnce()
         }
 
-        sem.wait()
+        if sem.wait(timeout: .now() + 6.0) == .timedOut {
+            self.recordStreamFailed("Timed out waiting for ScreenCaptureKit stream start (6s)")
+            throw CaptureFailure.streamStartFailed("Timed out waiting for ScreenCaptureKit stream start (6s)")
+        }
         if let err = startError {
             throw err
         }
@@ -253,6 +273,12 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         while latestCGImage == nil && isRunning {
             if !condition.wait(until: deadline) { break }
         }
+        condition.unlock()
+    }
+
+    private func retainPendingStream(_ newStream: SCStream) {
+        condition.lock()
+        stream = newStream
         condition.unlock()
     }
 
@@ -557,6 +583,7 @@ enum CaptureFailure: LocalizedError {
     case permissionDenied
     case noDisplayAvailable
     case noFrameYet
+    case streamStartFailed(String)
     case encodeFailed(String)
 
     var errorDescription: String? {
@@ -567,6 +594,8 @@ enum CaptureFailure: LocalizedError {
             return "No shareable display found by ScreenCaptureKit."
         case .noFrameYet:
             return "ScreenCaptureKit stream started but no frame has been delivered yet."
+        case .streamStartFailed(let msg):
+            return "ScreenCaptureKit stream failed to start: \(msg)"
         case .encodeFailed(let msg):
             return "Image encoding failed: \(msg)"
         }

@@ -13,6 +13,11 @@
 - **图像像素坐标直通**：默认坐标与返回图片像素 1:1 对齐（自动处理 Retina 缩放与局部裁剪偏移），杜绝 2× 坐标偏移错误。
 - **双输入引擎 + 95/95 物理键码缓存 + 无损中文粘贴**：`CGEvent`（0.5 ms 键间延迟）+ 可选 `IOHIDPostEvent`（`IOHIDSystem`），基于 `TISCopyCurrentASCIICapableKeyboardLayoutInputSource` + `UCKeyTranslate` 构建并缓存键码表（监听 `kTISNotifySelectedKeyboardInputSourceChanged` 自动刷新），中文拼音输入法下 95/95 可打印 ASCII 全覆盖（可运行 `--self-test-keymap` 自测）；另支持无损恢复原剪贴板的 `paste_text`。
 - **人类绝对优先保护（Shared Control）**：后台被动 `CGEventTap` 通过 `eventSourceUserData` 魔法标记区分人类与 AI 事件——人类一动键鼠立刻触发静默期退让；**600 ms 内双击 `Escape` 紧急急停**并释放所有修饰键；默认拦截密码管理器与 `IsSecureEventInputEnabled()` 状态。
+- **明确任务生命周期 + 零焦点抢占原生悬浮视觉 HUD（`skydive_begin` / `skydive_finish` / `skydive_cancel` + `OverlayHUD`）**：
+  - 显式任务会话：`skydive_begin` 开启任务并点亮屏幕四边柔光边框与顶部毛玻璃状态胶囊；执行操作时为🔵蓝色边框，AI 思考/等待下一步时为🟣紫色呼吸态并实时显示已等待秒数（**不会因思考超时而提前隐藏边框误导用户**）；
+  - 任务结束调用 `skydive_finish`（或中止调用 `skydive_cancel` / 双击 `Esc` 急停）后，**立刻熄灭屏幕边框**并弹出✅绿色完成提示（附轻柔系统提示音）明确交还控制权；
+  - 点击坐标自动触发扩散涟漪；所有浮窗完全鼠标穿透、绝不抢焦点，且通过 `NSWindow.sharingType = .none` 在 WindowServer 合成层**自动从 AI 截屏画面中隐身**。
+- **运行版本与状态自检（`skydive_status` / `skydive_doctor`）**：返回运行中的版本号、PID、可执行文件路径、启动时间、当前任务会话状态与权限诊断结果。
 - **按需 `AXUIElement` 语义树（`skydive_inspect_ui`）**：主循环走纯视觉保证速度，需要精准元素结构时按需读取（自动开启 `AXManualAccessibility` 暴露 Chrome/Electron 节点，并把元素中心投影到图像像素坐标）。
 
 ## 构建

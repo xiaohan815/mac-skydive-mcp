@@ -2,12 +2,26 @@ import AppKit
 import CoreGraphics
 import Foundation
 
+private struct ActiveTaskSession {
+    let id: String
+    let task: String
+    let expectedApp: String?
+    let maxIdleSec: Int
+    let startedAt: Date
+    var lastActivityAt: Date
+    var stepCount: Int
+}
+
 final class ToolRouter {
     private let capture = ScreenCaptureEngine()
     private let guardMonitor = HumanInputGuard()
     private let injector = InputInjector()
     private let axInspector = AccessibilityInspector()
+    private let hud = OverlayHUD()
     private let stateLock = NSLock()
+
+    // Explicit task session lifecycle state
+    private var activeSession: ActiveTaskSession? = nil
 
     // Configurable defaults
     private var defaultMaxWidth: Int = 1280
@@ -23,11 +37,14 @@ final class ToolRouter {
     init() {
         guardMonitor.onEmergencyStop = { [weak self] in
             self?.injector.releaseAllModifiers()
+            self?.clearActiveSession()
+            self?.hud.update(state: .emergencyStopped, autoHideAfter: 4.5, playSound: true)
         }
         guardMonitor.start()
     }
 
     deinit {
+        hud.hide()
         guardMonitor.stop()
         capture.stop()
     }
@@ -202,8 +219,64 @@ final class ToolRouter {
                 ])
             ),
             MCPToolDefinition(
+                name: "skydive_begin",
+                description: "Start an explicit macOS automation task session. Lights up the on-screen perimeter border and top status pill continuously until skydive_finish or skydive_cancel is called (or the user presses Escape twice), so long LLM thinking pauses never falsely look like the task ended. Always prefer wrapping multi-step tasks in skydive_begin -> ... -> skydive_finish / skydive_cancel.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "task": .object(["type": .string("string"), "description": .string("Short human-readable task title shown in the HUD pill (e.g. '在 Chrome 中搜索并提交表单').")]),
+                        "expected_app": .object(["type": .string("string"), "description": .string("Optional default target-focus fence (app name or bundle ID) inherited by skydive_act calls in this session unless overridden.")]),
+                        "max_idle_sec": .object(["type": .string("integer"), "description": .string("Safety watchdog timeout in seconds if client crashes without calling skydive_finish (30..1800, default 300).")])
+                    ]),
+                    "required": .array([.string("task")]),
+                    "additionalProperties": .bool(false)
+                ])
+            ),
+            MCPToolDefinition(
+                name: "skydive_finish",
+                description: "Explicitly finish the current automation task session, turn off the glowing screen edge border immediately, and show a green completion pill (with optional soft Pop sound) so the user clearly knows control has returned.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "message": .object(["type": .string("string"), "description": .string("Optional concise completion summary (e.g. '已提交并保存，可自由操作').")]),
+                        "play_sound": .object(["type": .string("boolean"), "description": .string("Play subtle macOS completion sound. Default true.")])
+                    ]),
+                    "additionalProperties": .bool(false)
+                ])
+            ),
+            MCPToolDefinition(
+                name: "skydive_cancel",
+                description: "Explicitly cancel/abort the current automation task session, immediately turn off the screen edge border, and hand control back to the user.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "reason": .object(["type": .string("string"), "description": .string("Optional cancellation reason shown briefly in the HUD pill.")]),
+                        "play_sound": .object(["type": .string("boolean"), "description": .string("Play subtle sound. Default false.")])
+                    ]),
+                    "additionalProperties": .bool(false)
+                ])
+            ),
+            MCPToolDefinition(
+                name: "skydive_notify",
+                description: "Update the on-screen visual status HUD directly for ad-hoc status messages. Prefer skydive_begin / skydive_finish / skydive_cancel for full task lifecycles; calling skydive_notify with state='done', 'error', or 'hide' also ends any active task session.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "state": .object([
+                            "type": .string("string"),
+                            "enum": .array([.string("working"), .string("thinking"), .string("done"), .string("error"), .string("hide")]),
+                            "description": .string("HUD state: 'done' turns off edge border and flashes green completion pill; 'hide' dismisses HUD immediately.")
+                        ]),
+                        "message": .object(["type": .string("string"), "description": .string("Short human-readable status message (e.g. '已打开百度并完成搜索').")]),
+                        "play_sound": .object(["type": .string("boolean"), "description": .string("Optional subtle system sound (defaults to true for 'done', false otherwise).")])
+                    ]),
+                    "required": .array([.string("state")]),
+                    "additionalProperties": .bool(false)
+                ])
+            ),
+            MCPToolDefinition(
                 name: "skydive_set_config",
-                description: "Tune runtime settings: mouse_backend ('cgevent' or 'iohid'), typing_delay_ms, quiet_period_ms, max_width, quality, shows_cursor, or display_id.",
+                description: "Tune runtime settings: mouse_backend ('cgevent' or 'iohid'), typing_delay_ms, quiet_period_ms, max_width, quality, shows_cursor, hud_enabled, hud_sound, or display_id.",
                 inputSchema: .object([
                     "type": .string("object"),
                     "properties": .object([
@@ -213,6 +286,8 @@ final class ToolRouter {
                         "max_width": .object(["type": .string("integer")]),
                         "quality": .object(["type": .string("number")]),
                         "shows_cursor": .object(["type": .string("boolean")]),
+                        "hud_enabled": .object(["type": .string("boolean")]),
+                        "hud_sound": .object(["type": .string("boolean")]),
                         "display_id": .object(["type": .string("integer")])
                     ]),
                     "additionalProperties": .bool(false)
@@ -250,6 +325,14 @@ final class ToolRouter {
             return handleClipboard(arguments)
         case "skydive_resume":
             return handleResume(arguments)
+        case "skydive_begin":
+            return handleBegin(arguments)
+        case "skydive_finish":
+            return handleFinish(arguments)
+        case "skydive_cancel":
+            return handleCancel(arguments)
+        case "skydive_notify":
+            return handleNotify(arguments)
         case "skydive_set_config":
             return handleSetConfig(arguments)
         case "skydive_doctor":
@@ -274,6 +357,8 @@ final class ToolRouter {
 
         let obj: JSONValue = .object([
             "ok": .bool(true),
+            "server": serverMetadataJSON(),
+            "session": sessionMetadataJSON(),
             "permissions": .object([
                 "screen_recording": .bool(ScreenCaptureEngine.hasScreenRecordingPermission()),
                 "accessibility": .bool(InputInjector.hasAccessibilityPermission()),
@@ -307,7 +392,9 @@ final class ToolRouter {
                 "typing_delay_ms": .double(injector.typingDelayMs),
                 "default_max_width": .int(Int64(mw)),
                 "default_quality": .double(q),
-                "default_format": .string(fmt)
+                "default_format": .string(fmt),
+                "hud_enabled": .bool(hud.enabled),
+                "hud_sound": .bool(hud.soundEnabled)
             ]),
             "displays": .array(displays)
         ])
@@ -320,6 +407,10 @@ final class ToolRouter {
         let maxW = args["max_width"]?.intValue ?? currentDefaultMaxWidth()
         let quality = args["quality"]?.doubleValue ?? currentDefaultQuality()
         let format = args["format"]?.stringValue ?? currentDefaultFormat()
+
+        if let session = touchActiveSession(incrementStep: false) {
+            hud.update(state: .thinking("\(session.task) · 观察画面"), autoHideAfter: TimeInterval(session.maxIdleSec))
+        }
 
         do {
             try capture.ensureStarted(displayID: displayID)
@@ -361,7 +452,9 @@ final class ToolRouter {
         let maxW = args["max_width"]?.intValue ?? currentDefaultMaxWidth()
         let ignoreQuiet = args["ignore_quiet_period"]?.boolValue ?? false
         let allowSensitive = args["allow_sensitive_apps"]?.boolValue ?? false
-        let expectedApp = args["expected_app"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sessionExpectedApp = currentActiveSession()?.expectedApp
+        let explicitExpectedApp = args["expected_app"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expectedApp = (explicitExpectedApp?.isEmpty == false) ? explicitExpectedApp : sessionExpectedApp
         let verifyChanged = args["verify_changed"]?.boolValue ?? false
         let verifyText = args["verify_text"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -384,6 +477,7 @@ final class ToolRouter {
         // 1. Check Emergency Stop & Human Quiet Period
         switch guardMonitor.checkCanInject(ignoreQuietPeriod: ignoreQuiet) {
         case .emergencyStopped(let sinceMs):
+            hud.update(state: .emergencyStopped, autoHideAfter: 4.5)
             return resultWithOptionalScreenshot(
                 extra: [
                     "ok": .bool(false),
@@ -396,6 +490,7 @@ final class ToolRouter {
                 isError: true
             )
         case .humanQuietPeriod(let remainingMs, let activity):
+            hud.update(state: .yielding(localizeActivity(activity)), autoHideAfter: 2.0)
             return resultWithOptionalScreenshot(
                 extra: [
                     "ok": .bool(false),
@@ -439,6 +534,13 @@ final class ToolRouter {
         let baselineFrameID = capture.currentFrameID()
 
         // 3. Execute actions sequentially with per-step safety & interruption checks
+        let actionSummary = actionList.compactMap { $0["action"]?.stringValue }.prefix(3).joined(separator: " → ")
+        if let session = touchActiveSession(incrementStep: true) {
+            hud.update(state: .acting("\(session.task) · \(actionSummary)"), autoHideAfter: nil)
+        } else {
+            hud.update(state: .acting(actionSummary), autoHideAfter: 25.0)
+        }
+
         let actStart = CFAbsoluteTimeGetCurrent()
         var executedCount = 0
         var executedKinds: [JSONValue] = []
@@ -447,6 +549,7 @@ final class ToolRouter {
             // Re-check human interruption between batch steps
             switch guardMonitor.checkCanInject(ignoreQuietPeriod: ignoreQuiet) {
             case .emergencyStopped:
+                hud.update(state: .emergencyStopped, autoHideAfter: 4.5)
                 return resultWithOptionalScreenshot(
                     extra: [
                         "ok": .bool(false),
@@ -461,6 +564,7 @@ final class ToolRouter {
                     isError: true
                 )
             case .humanQuietPeriod(let rem, let activity):
+                hud.update(state: .yielding(localizeActivity(activity)), autoHideAfter: 2.0)
                 return resultWithOptionalScreenshot(
                     extra: [
                         "ok": .bool(false),
@@ -601,6 +705,13 @@ final class ToolRouter {
         }
 
         let totalMs = ((CFAbsoluteTimeGetCurrent() - t0) * 1000.0 * 100).rounded() / 100
+        // Keep border persistently lit during an active session (never falsely hide on long LLM pauses);
+        // for ad-hoc calls outside skydive_begin, clearly indicate waiting for next command.
+        if let session = touchActiveSession(incrementStep: false) {
+            hud.update(state: .thinking("AI 任务中 · \(session.task)"), autoHideAfter: TimeInterval(session.maxIdleSec))
+        } else {
+            hud.update(state: .thinking("AI 思考下一步（未调用 skydive_finish）"), autoHideAfter: 25.0)
+        }
         let focusWinTitle = focusedWindowTitleForFrontmost()
         var extra: [String: JSONValue] = [
             "ok": .bool(true),
@@ -652,6 +763,7 @@ final class ToolRouter {
             let pt = mapToScreenPoint(x: x, y: y, coordSpace: cs)
             let btn = step["button"]?.stringValue ?? "left"
             let count = step["click_count"]?.intValue ?? 1
+            hud.showClickRipple(at: pt, isRightClick: btn.lowercased().hasPrefix("r"))
             try injector.click(at: pt, button: btn, clickCount: count)
 
         case "double_click":
@@ -659,6 +771,7 @@ final class ToolRouter {
                 throw InputError.eventCreationFailed("double_click requires x and y")
             }
             let pt = mapToScreenPoint(x: x, y: y, coordSpace: cs)
+            hud.showClickRipple(at: pt, isRightClick: false)
             try injector.click(at: pt, button: "left", clickCount: 2)
 
         case "right_click":
@@ -666,6 +779,7 @@ final class ToolRouter {
                 throw InputError.eventCreationFailed("right_click requires x and y")
             }
             let pt = mapToScreenPoint(x: x, y: y, coordSpace: cs)
+            hud.showClickRipple(at: pt, isRightClick: true)
             try injector.click(at: pt, button: "right", clickCount: 1)
 
         case "drag":
@@ -677,6 +791,7 @@ final class ToolRouter {
             let p2 = mapToScreenPoint(x: tx, y: ty, coordSpace: cs)
             let btn = step["button"]?.stringValue ?? "left"
             let dur = step["ms"]?.intValue ?? 220
+            hud.showClickRipple(at: p1, isRightClick: btn.lowercased().hasPrefix("r"))
             try injector.drag(from: p1, to: p2, button: btn, durationMs: dur)
 
         case "scroll":
@@ -810,11 +925,22 @@ final class ToolRouter {
         }
         let baseline = capture.currentFrameID()
 
+        if let session = touchActiveSession(incrementStep: true) {
+            hud.update(state: .acting("\(session.task) · 打开 \(app)"), autoHideAfter: nil)
+        } else {
+            hud.update(state: .acting("打开 \(app)"), autoHideAfter: 20.0)
+        }
         let activation: (activated: Bool, activateMs: Double, frontName: String, frontBundle: String, focusedWindow: String?)
         do {
             activation = try openOrActivateApp(app, activateTimeoutMs: max(800, waitTimeout))
         } catch {
+            hud.update(state: .error("打开 \(app) 失败"), autoHideAfter: 2.8)
             return .error(error.localizedDescription, code: "open_app_failed")
+        }
+        if let session = touchActiveSession(incrementStep: false) {
+            hud.update(state: .thinking("AI 任务中 · \(session.task)"), autoHideAfter: TimeInterval(session.maxIdleSec))
+        } else {
+            hud.update(state: .thinking("AI 思考下一步（未调用 skydive_finish）"), autoHideAfter: 25.0)
         }
 
         let baseExtra: [String: JSONValue] = [
@@ -872,6 +998,7 @@ final class ToolRouter {
 
     private func handleResume(_ args: [String: JSONValue]) -> MCPToolResult {
         guardMonitor.resumeFromEmergencyStop()
+        hud.hide()
         let wantShot = args["return_screenshot"]?.boolValue ?? false
         return resultWithOptionalScreenshot(
             extra: ["ok": .bool(true), "emergency_stopped": .bool(false)],
@@ -879,6 +1006,190 @@ final class ToolRouter {
             maxWidth: currentDefaultMaxWidth(),
             isError: false
         )
+    }
+
+    private func handleBegin(_ args: [String: JSONValue]) -> MCPToolResult {
+        guard let rawTask = args["task"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTask.isEmpty else {
+            return .error("Missing non-empty 'task' parameter.", code: "invalid_arguments")
+        }
+        let expectedApp = args["expected_app"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let maxIdleSec = max(30, min(1800, args["max_idle_sec"]?.intValue ?? 300))
+        let now = Date()
+        let session = ActiveTaskSession(
+            id: String(UUID().uuidString.prefix(8)).lowercased(),
+            task: rawTask,
+            expectedApp: (expectedApp?.isEmpty == false) ? expectedApp : nil,
+            maxIdleSec: maxIdleSec,
+            startedAt: now,
+            lastActivityAt: now,
+            stepCount: 0
+        )
+
+        stateLock.lock()
+        activeSession = session
+        stateLock.unlock()
+
+        hud.update(state: .thinking("AI 任务中 · \(session.task)"), autoHideAfter: TimeInterval(maxIdleSec))
+
+        return .text(.object([
+            "ok": .bool(true),
+            "session_id": .string(session.id),
+            "task": .string(session.task),
+            "expected_app": session.expectedApp.map { .string($0) } ?? .null,
+            "max_idle_sec": .int(Int64(session.maxIdleSec))
+        ]))
+    }
+
+    private func handleFinish(_ args: [String: JSONValue]) -> MCPToolResult {
+        let prev = clearActiveSession()
+        let customMsg = args["message"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let playSound = args["play_sound"]?.boolValue ?? true
+
+        let displayMsg: String
+        if let customMsg, !customMsg.isEmpty {
+            displayMsg = customMsg
+        } else if let prev {
+            displayMsg = "已完成 · \(prev.task)"
+        } else {
+            displayMsg = "AI 已完成，可自由操作"
+        }
+
+        hud.update(state: .done(displayMsg), autoHideAfter: 2.8, playSound: playSound)
+
+        let durationMs: Double = prev.map { ((Date().timeIntervalSince($0.startedAt) * 1000.0) * 100).rounded() / 100 } ?? 0
+        return .text(.object([
+            "ok": .bool(true),
+            "finished": .bool(true),
+            "had_active_session": .bool(prev != nil),
+            "session_id": prev.map { .string($0.id) } ?? .null,
+            "task": prev.map { .string($0.task) } ?? .null,
+            "steps": .int(Int64(prev?.stepCount ?? 0)),
+            "duration_ms": .double(durationMs),
+            "message": .string(displayMsg)
+        ]))
+    }
+
+    private func handleCancel(_ args: [String: JSONValue]) -> MCPToolResult {
+        let prev = clearActiveSession()
+        let reason = args["reason"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let playSound = args["play_sound"]?.boolValue ?? false
+
+        let displayMsg: String
+        if let reason, !reason.isEmpty {
+            displayMsg = "■ 任务已取消 · \(reason)"
+        } else if let prev {
+            displayMsg = "■ 已取消 · \(prev.task)"
+        } else {
+            displayMsg = "■ 任务已取消，屏幕已交还"
+        }
+
+        hud.update(state: .error(displayMsg), autoHideAfter: 2.8, playSound: playSound)
+
+        return .text(.object([
+            "ok": .bool(true),
+            "cancelled": .bool(true),
+            "had_active_session": .bool(prev != nil),
+            "session_id": prev.map { .string($0.id) } ?? .null,
+            "reason": reason.map { .string($0) } ?? .null
+        ]))
+    }
+
+    private func handleNotify(_ args: [String: JSONValue]) -> MCPToolResult {
+        guard let stateStr = args["state"]?.stringValue else {
+            return .error("Missing 'state' parameter.", code: "invalid_arguments")
+        }
+        let message = args["message"]?.stringValue ?? ""
+        let playSound = args["play_sound"]?.boolValue ?? (stateStr == "done")
+        let sessionIdle: TimeInterval? = currentActiveSession().map { TimeInterval($0.maxIdleSec) }
+
+        switch stateStr {
+        case "working":
+            hud.update(state: .acting(message), autoHideAfter: sessionIdle ?? 25.0, playSound: playSound)
+        case "thinking":
+            hud.update(state: .thinking(message), autoHideAfter: sessionIdle ?? 25.0, playSound: playSound)
+        case "done":
+            _ = clearActiveSession()
+            hud.update(state: .done(message), autoHideAfter: 2.8, playSound: playSound)
+        case "error":
+            _ = clearActiveSession()
+            hud.update(state: .error(message), autoHideAfter: 3.5, playSound: playSound)
+        case "hide":
+            _ = clearActiveSession()
+            hud.hide()
+        default:
+            return .error("Invalid HUD state '\(stateStr)'.", code: "invalid_arguments")
+        }
+        return .text(.object([
+            "ok": .bool(true),
+            "state": .string(stateStr),
+            "message": .string(message)
+        ]))
+    }
+
+    private func currentActiveSession() -> ActiveTaskSession? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return activeSession
+    }
+
+    @discardableResult
+    private func touchActiveSession(incrementStep: Bool) -> ActiveTaskSession? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard var s = activeSession else { return nil }
+        s.lastActivityAt = Date()
+        if incrementStep { s.stepCount += 1 }
+        activeSession = s
+        return s
+    }
+
+    @discardableResult
+    private func clearActiveSession() -> ActiveTaskSession? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let prev = activeSession
+        activeSession = nil
+        return prev
+    }
+
+    private func serverMetadataJSON() -> JSONValue {
+        .object([
+            "name": .string(MacSkydiveMetadata.name),
+            "version": .string(MacSkydiveMetadata.version),
+            "pid": .int(Int64(ProcessInfo.processInfo.processIdentifier)),
+            "executable_path": .string(CommandLine.arguments.first ?? ""),
+            "started_at": .string(MacSkydiveMetadata.startedAtISO8601)
+        ])
+    }
+
+    private func sessionMetadataJSON() -> JSONValue {
+        guard let s = currentActiveSession() else {
+            return .object(["active": .bool(false)])
+        }
+        let now = Date()
+        let elapsedMs = ((now.timeIntervalSince(s.startedAt) * 1000.0) * 100).rounded() / 100
+        let idleMs = ((now.timeIntervalSince(s.lastActivityAt) * 1000.0) * 100).rounded() / 100
+        return .object([
+            "active": .bool(true),
+            "session_id": .string(s.id),
+            "task": .string(s.task),
+            "expected_app": s.expectedApp.map { .string($0) } ?? .null,
+            "step_count": .int(Int64(s.stepCount)),
+            "elapsed_ms": .double(elapsedMs),
+            "idle_ms": .double(idleMs),
+            "max_idle_sec": .int(Int64(s.maxIdleSec))
+        ])
+    }
+
+    private func localizeActivity(_ activity: String) -> String {
+        switch activity {
+        case "pointer_move": return "鼠标移动"
+        case "mouse_click": return "鼠标点击"
+        case "mouse_drag": return "鼠标拖拽"
+        case "scroll": return "滚轮操作"
+        case "keyboard": return "键盘输入"
+        default: return "输入"
+        }
     }
 
     private func handleSetConfig(_ args: [String: JSONValue]) -> MCPToolResult {
@@ -894,6 +1205,12 @@ final class ToolRouter {
         if let sc = args["shows_cursor"]?.boolValue {
             capture.setShowsCursor(sc)
         }
+        if let he = args["hud_enabled"]?.boolValue {
+            hud.enabled = he
+        }
+        if let hs = args["hud_sound"]?.boolValue {
+            hud.soundEnabled = hs
+        }
         stateLock.lock()
         if let mw = args["max_width"]?.intValue {
             defaultMaxWidth = max(256, min(3840, mw))
@@ -903,6 +1220,7 @@ final class ToolRouter {
         }
         if let did = args["display_id"]?.intValue {
             defaultDisplayID = CGDirectDisplayID(did)
+            hud.setActiveDisplay(CGDirectDisplayID(did))
         }
         stateLock.unlock()
 
@@ -948,6 +1266,7 @@ final class ToolRouter {
         return .text(.object([
             "ok": .bool(hasScreen && hasAX),
             "ready": .bool(hasScreen && hasAX),
+            "server": serverMetadataJSON(),
             "checks": .object([
                 "screen_recording": .bool(hasScreen),
                 "accessibility": .bool(hasAX),

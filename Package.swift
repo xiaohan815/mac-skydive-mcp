@@ -25,6 +25,7 @@ let package = Package(
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("IOKit"),
                 .linkedFramework("ImageIO"),
+                .linkedFramework("QuartzCore"),
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("UniformTypeIdentifiers")
             ]

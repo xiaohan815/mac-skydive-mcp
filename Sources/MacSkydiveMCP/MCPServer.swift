@@ -1,9 +1,19 @@
 import Foundation
 
+enum MacSkydiveMetadata {
+    static let name = "mac-skydive-mcp"
+    static let version = "0.2.0"
+    static let startedAtISO8601: String = {
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime]
+        return fmt.string(from: Date())
+    }()
+}
+
 /// Stdio JSON-RPC 2.0 MCP Server (supports newline-delimited JSON per MCP stdio spec).
 final class MCPServer {
-    private let serverName = "mac-skydive-mcp"
-    private let serverVersion = "0.1.0"
+    private let serverName = MacSkydiveMetadata.name
+    private let serverVersion = MacSkydiveMetadata.version
     private let protocolVersion = "2024-11-05"
     private let router: ToolRouter
     private let writeLock = NSLock()

@@ -18,9 +18,10 @@ if CommandLine.arguments.contains("--self-test-keymap") {
     exit(res.matched == res.total ? 0 : 1)
 }
 
-// Initialize NSApplication in accessory/headless mode so AppKit/NSWorkspace/NSPasteboard work cleanly.
+// Initialize NSApplication in accessory mode: hidden from Dock/Cmd+Tab,
+// while supporting non-activating floating OverlayHUD panels.
 _ = NSApplication.shared
-NSApp.setActivationPolicy(.prohibited)
+NSApp.setActivationPolicy(.accessory)
 
 let router = ToolRouter()
 let server = MCPServer(router: router)
@@ -32,8 +33,10 @@ signal(SIGTERM) { _ in
     exit(0)
 }
 
-// Run stdio MCP loop on a dedicated worker thread while pumping RunLoop.main
-// so NSWorkspace, DistributedNotificationCenter (keyboard layout changes), and AppKit stay live.
+// Run stdio MCP loop on a dedicated worker thread while RunLoop.main pumps AppKit,
+// NSWorkspace, DistributedNotificationCenter, and OverlayHUD panels without triggering
+// standalone NSApplication LaunchServices check-in (which can disrupt ScreenCaptureKit XPC
+// for unbundled CLI helpers).
 let stdioThread = Thread {
     server.runLoop()
     exit(0)
